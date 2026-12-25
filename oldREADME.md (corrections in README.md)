@@ -1,0 +1,870 @@
+# Google+ Android 4.3.1 — Protocol Reverse Engineering
+
+**APK:** `com.google.android.apps.plus` **4.3.1.63038142** (minAPI 10, armeabi)  
+**Focus:** internal **plusi / ozInternal** mobile API (not public REST `plus/v1`)  
+**Method:** static DEX analysis + string-constant deobfuscation of ProGuard names
+
+Related artifacts in this folder:
+
+| File | Description |
+|------|-------------|
+| `gplus_deobfuscator.py` | Reusable string-based deobfuscator |
+| `gplus_deobfuscation_map.json` | Full rename map + 100+ RPC ops |
+| `gplus_deobfuscation_report.md` | Class catalog |
+| `important_ops_detail.json` | Field/method detail for critical classes |
+
+---
+
+## 1. Big picture
+
+```
+App (EsService / *Operation)
+    │
+    │  OAuth2 token from GMS (account type com.google)
+    │  scopes: plus.me, plus.stream.*, plus.circles.*, plus.photos.*, plus.native
+    ▼
+HttpsURLConnection / Apache HttpClient
+    │
+    │  POST https://www.googleapis.com/plusi/v3/ozInternal/{method}
+    │  Content-Type: application/x-protobuf
+    │  Authorization: Bearer <token>
+    │  X-Mobile-Google-Client / -Version / -Features
+    ▼
+Google Apiary (plusi) backend
+```
+
+Default host and path are **hardcoded in the binary**:
+
+```
+Host:  www.googleapis.com
+Path:  /plusi/v3/ozInternal/
+URL:   https://www.googleapis.com/plusi/v3/ozInternal/{rpc_method}
+```
+
+Overridable via debug properties (`PLUS_FRONTEND_URL`, `PLUS_FRONTEND_PATH`, `PLUS_BACKEND_URL`, …).
+
+---
+
+## 2. Deobfuscated network stack
+
+ProGuard renamed almost everything to `La;`, `Lbrk;`, etc. String literals survived.
+
+```
+java.lang.Object
+└─ Ldxb;   HttpOperation
+   │         execute, retry, log request/response, Authorization header
+   │         fields: Context, URL pieces, request body byte[], Exception, …
+   │         default Content-Type getter returns "application/json" (overridden below)
+   └─ Ldww;  ApiaryHttpOperation
+      │         parses Apiary errors: domain / reason / message / debugInfo
+      │         Content-Type: application/x-protobuf
+      └─ Ldxi;  ProtobufPostOperation
+         │         HTTP method = POST
+         │         embeds OAuth2 scope string for plus.*
+         ├─ Lbrk;  EsHttpOperation
+         │  │       requires active EsAccount (Ldjs;)
+         │  │       rejects notifications-only accounts for some ops
+         │  └─ Lxo;, Lyu;, Lyv;, Lzn;, …   one class per RPC method
+         └─ Labp;, Ladr;, …                some ops extend Ldxi; directly
+```
+
+### Supporting types
+
+| Obfuscated | Role | Evidence |
+|------------|------|----------|
+| `Ldjs;` | **EsAccount** (Parcelable) | `"Account name:"`, `"Gaia id:"`, display name, profile photo URL, isPlusPage, loggedIn |
+| `Lgqx;` | **Protobuf message base** (MessageNano-like) | `cachedSize`, `"Did not write as much data as expected."` |
+| `Lese;`, `Leoo;`, … | Concrete protobuf request/response messages | extend message base, field `apiHeader` |
+| `Ldxk;` | **PlusiUrlBuilder** | strings `www.googleapis.com`, `/plusi/v3/ozInternal/` |
+| `Lckr;` | **EsProperty** (debug/config enum) | all `PLUS_*` and `debug.plus.*` keys |
+| `Laid;` | Notification fetch reason enum | `USER_INITIATED`, `TICKLE`, `HEAVY_TICKLE`, `ACCOUNT_SYNC`, … |
+| `Ldxm;` | HTTP channel / request factory handle | held by every `HttpOperation` |
+
+---
+
+## 3. Request format (most important RPCs)
+
+### 3.1 Common HTTP envelope
+
+```http
+POST /plusi/v3/ozInternal/{method} HTTP/1.1
+Host: www.googleapis.com
+Content-Type: application/x-protobuf
+Authorization: Bearer ya29.…
+X-Mobile-Google-Client: <app identity>
+X-Mobile-Google-Client-Version: <version>
+X-Mobile-Google-Features: <feature flags>
+Content-Length: <n>
+
+<protobuf bytes>
+```
+
+Optional / situational:
+
+| Header | When |
+|--------|------|
+| `X-Google-Backend-Override` | Dogfood / backend steering |
+| `X-Auth-Time` | Auth timestamp |
+| `X-Upload-Content-Type` | Resumable media upload |
+| `X-Upload-Content-Length` | Resumable media upload |
+| `Authorization: AuthSub token=…` | Legacy path (still in binary) |
+
+Batching (multiple RPCs in one HTTP call):
+
+```http
+Content-Type: multipart/mixed; boundary=MultiPartRequest
+
+--MultiPartRequest
+Content-Type: application/http
+Content-ID: <item:0>
+
+POST /plusi/v3/ozInternal/getactivities HTTP/1.1
+Content-Type: application/x-protobuf
+…
+
+--MultiPartRequest--
+```
+
+### 3.2 Auth
+
+Account type: `com.google` via Google Play Services.
+
+Scope string embedded in `ProtobufPostOperation`:
+
+```
+oauth2:https://www.googleapis.com/auth/plus.me
+  https://www.googleapis.com/auth/plus.stream.read
+  https://www.googleapis.com/auth/plus.stream.write
+  https://www.googleapis.com/auth/plus.circles.write
+  https://www.googleapis.com/auth/plus.circles.read
+  https://www.googleapis.com/auth/plus.photos.readwrite
+  https://www.googleapis.com/auth/plus.native
+```
+
+Also used: `oauth2:https://www.googleapis.com/auth/gcm`
+
+OAuth client IDs in binary:
+
+- `862067606707.apps.googleusercontent.com` (default in EsProperty)
+- `659910861946.apps.googleusercontent.com`
+
+API key (maps / misc): `AIzaSyAYfoSs86LzFMXNWJhyeGtZp0ijdZb_uGU`
+
+### 3.3 URL construction
+
+`PlusiUrlBuilder` (`Ldxk;`) concatenates:
+
+```
+https:// + www.googleapis.com + /plusi/v3/ozInternal/ + {method}
+```
+
+Unless overridden by:
+
+| Property | Debug key |
+|----------|-----------|
+| `PLUS_FRONTEND_URL` | `debug.plus.frontend.url` |
+| `PLUS_FRONTEND_PATH` | `debug.plus.frontend.path` |
+| `PLUS_BACKEND_URL` | `debug.plus.backend.url` |
+| `PLUS_CLIENTID` | `debug.plus.clientid` |
+| `PLUS_APIARY_AUTH_TOKEN` | `debug.plus.apiary_token` |
+
+---
+
+## 4. Critical RPC methods
+
+Each method is a dedicated subclass. Constructor takes `Context`, often `EsAccount` (`Ldjs;`), and method-specific args. The method id string is passed into the HTTP layer as the path suffix.
+
+### 4.1 Stream — `getactivities` / `getactivity`
+
+| Item | Value |
+|------|--------|
+| Classes | `Lxo;`, `Lyu;` (`GetActivitiesOp`), `Lyv;` |
+| Method ids | `getactivities`, `getactivitiesbyid`, `getactivity`, `get_activity_complete` |
+| Super | `EsHttpOperation` (`Lbrk;`) |
+
+**GetActivities fields (Lyu; / richer variant):**
+
+| Field | Likely meaning |
+|-------|----------------|
+| `a` (int) | Stream / view kind |
+| `b`, `c`, `q`, `s` (String) | Stream key, continuity tokens |
+| `d` (EsAccount) | Account |
+| `t` (byte[]) | Serialized request or resume blob |
+| `x` (String[]) | Filter ids |
+| `z` (long) | Timestamp |
+| `r` (boolean) | Flags (e.g. soft refresh) |
+
+Log strings show pagination:
+
+```
+Sent token …
+… and received token …
+… activities for … at time … with …
+```
+
+Stream key fragments in binary include prefixes like `f.` (circle/stream categories). Special circle id: `v.all.circles`.
+
+**GetActivity** fields: activity id string(s) + account — single-activity fetch.
+
+### 4.2 Create post — `postactivity`
+
+| Item | Value |
+|------|--------|
+| Class | `Labp;` |
+| Method id | `postactivity` |
+| Super | `ProtobufPostOperation` (`Ldxi;`) directly |
+
+Fields:
+
+| Field | Type | Likely meaning |
+|-------|------|----------------|
+| `a` | EsAccount | Poster |
+| `b` | protobuf msg (`Lese;`) | Post body (text, media refs, ACL) |
+| `c` | List | Additional attachments / audience entries |
+| `f` | protobuf base | Response buffer |
+| `g` | Context | Android context |
+
+Errors: `"Error saving default audience"`.
+
+### 4.3 Comments — `postcomment` / `editcomment` / `deletecomment`
+
+Method ids present: `postcomment`, `editcomment`, `deletecomment`.  
+Local mirror table: `activity_comments(activity_id, comment_id, author_id, content, plus_one_data, …)`.
+
+### 4.4 +1 — `plusone` / `photosplusone` / `getplusonepeople`
+
+Method ids: `plusone`, `photosplusone`, `getplusonepeople`.  
+Fields tracked locally: `plusone_id`, `plusone_count`, `plusone_by_me`, `viewer_can_plusone`.
+
+### 4.5 People / circles — `getpeopledata` / `getsimpleprofile` / `createcircle`
+
+| Method | Class | Notes |
+|--------|-------|-------|
+| `getpeopledata` | `Lzn;` | Response type `Leoo;` (protobuf + `apiHeader`) |
+| `getsimpleprofile` | `Lzt;` | Profile card by gaia/person id |
+| `getprofilesuspensioninfo` | `Lzu;` | Suspension state |
+| `createcircle` | `Lxs;` | Create circle |
+| `deletecircle` | `Lxx;` | Delete circle |
+| `addtocircle` | (mapped) | Add members |
+| `blockuser` | `Lxi;` | Block |
+
+Identity key everywhere: **`gaia_id`** (string). Account object also carries email-style **account name**.
+
+### 4.6 Photos — `getphoto` / `uploadmedia`
+
+| Method | Class | Notes |
+|--------|-------|-------|
+| `getphoto` | `Lzq;` | Metadata by photo id |
+| `uploadmedia` | `Ladr;` | Multipart + `/upload` |
+| `createmediabundle` | `Lxu;` | Bundle for attaching to a post |
+| `setprofilephoto` / `setscrapbookcoverphoto` | via upload path | Uses same upload op |
+
+**UploadMedia** details:
+
+- Path segment: `/upload`
+- Query-ish key: `uploadType`
+- Content: `multipart/related; boundary=onetwothreefourfivesixseven`
+- MIME sample: `image/jpeg`
+- Can set **profile** or **scrapbook** cover after upload
+- Fields include JPEG bytes (`byte[]`), crop `RectF`, target name strings
+
+CDN (read path, not plusi):
+
+```
+https://lh[3-6].googleusercontent.com/…
+https://lh[3-6].ggpht.com/…
+*-esmobile-opensocial.googleusercontent.com/gadgets/proxy
+```
+
+### 4.7 Notifications — `fetchnotifications`
+
+| Item | Value |
+|------|--------|
+| Class | `Lyo;` |
+| Method id | `fetchnotifications` |
+| Count variant | `fetchnotificationscount` (`Lyn;`) |
+
+Fields include:
+
+- reason enum (`Laid;`: `USER_INITIATED`, `TICKLE`, `HEAVY_TICKLE`, …)
+- protobuf blobs for continue tokens (`byte[]`)
+- timestamps / version watermarks
+
+Client package tag in requests: `android_gplus` / `GPLUS_APP`.
+
+GCM side channel (not plusi):
+
+```
+POST https://android.googleapis.com/gcm/groups
+Content-Type: application/json
+```
+
+JSON keys: `operation`, `notification_key`, `notification_key_name`, `registration_ids`.
+
+### 4.8 Squares / events / settings
+
+| Method | Purpose |
+|--------|---------|
+| `getsquares` / `getviewersquare` / `readsquaremembers` / `editsquaremembership` | Communities |
+| `eventread` / `eventupdate` / `deleteevent` / `inviteevent` | Events (`polling_token`, `resume_token`) |
+| `getmobilesettings` | Client config / OOB (`"Out of box required"`, gaia id in response) |
+| `getaudience` | ACL / share-target preview before post |
+
+---
+
+## 5. Protobuf notes
+
+- Wire type: **`application/x-protobuf`** (Android MessageNano-style: `cachedSize`, `unknownFieldData`, `apiHeader`).
+- Package remnant: `com.google.social.mobile.protos` (only `ControlPointParamsProto` unobfuscated).
+- Request/response messages are obfuscated classes extending the nano base (`Lgqx;` / `Lgqt;`).
+- **Field numbers are not recovered** by string analysis; they live in static field annotations / generated writeTo methods inside those classes.
+
+Practical approach for an emulator:
+
+1. Accept any protobuf body for a given method.
+2. Return a minimal valid nano message with `apiHeader` + empty payload, **or**
+3. Capture real traffic once with a patched host and replay field layouts.
+
+---
+
+## 6. Priority matrix for emulation
+
+Implement in this order:
+
+| Priority | Method | Why |
+|----------|--------|-----|
+| P0 | OAuth2 token acceptance | Nothing works without it |
+| P0 | `getmobilesettings` | Startup / OOB gate |
+| P0 | `getactivities` | Home stream |
+| P0 | `getactivity` | Open single post |
+| P1 | `postactivity` | Create post |
+| P1 | `getpeopledata` / `getsimpleprofile` | People tab |
+| P1 | `fetchnotifications` | Guns / badge |
+| P2 | `plusone`, comments | Engagement |
+| P2 | `createcircle` / `addtocircle` | Circles |
+| P2 | `uploadmedia` | Photos |
+| P3 | squares, events, location | Secondary surfaces |
+
+---
+
+## 7. Minimal interceptor / private-server sketch
+
+```text
+1. Patch PlusiUrlBuilder / EsProperty so:
+     PLUS_FRONTEND_URL  = https://your.example.com
+     PLUS_FRONTEND_PATH = /plusi/v3/ozInternal/
+   (or binary-patch "www.googleapis.com" → your host, same length or rebuild DEX)
+
+2. Server routes:
+     POST /plusi/v3/ozInternal/:method
+     Content-Type: application/x-protobuf
+
+3. For each :method in {getactivities, getactivity, postactivity, ...}:
+     - read raw body
+     - (optional) decode protobuf when schemas known
+     - write protobuf response with apiHeader success
+
+4. Auth:
+     - accept any Bearer token, or
+     - run a fake token endpoint and patch client id/scopes
+```
+
+Same-length host patch example (must match string length or rebuild string pool):
+
+```
+www.googleapis.com          (18 chars)
+s42013.pythonanywhere.com   (25 chars)  ← needs DEX string-pool rewrite
+```
+
+Use the same DEX string-pool rewriter approach as the Facebook Katana patch if the new host length differs.
+
+---
+
+## 8. Important constants (quick reference)
+
+```
+API base:     https://www.googleapis.com/plusi/v3/ozInternal/
+Content-Type: application/x-protobuf
+HTTP method:  POST
+Batch:        multipart/mixed; boundary=MultiPartRequest
+
+OAuth client: 862067606707.apps.googleusercontent.com
+API key:      AIzaSyAYfoSs86LzFMXNWJhyeGtZp0ijdZb_uGU
+Analytics:    UA-44842128-1
+
+Core RPCs:    getactivities, getactivity, postactivity,
+              getpeopledata, getsimpleprofile,
+              fetchnotifications, uploadmedia,
+              getmobilesettings, plusone, …
+
+Account type: com.google
+Account obj:  Ldjs; (EsAccount) — gaia_id + account name
+```
+
+---
+
+## 9. What is / isn’t recovered
+
+| Recovered | Not recovered (static-only) |
+|-----------|-----------------------------|
+| Host + path defaults | Protobuf field numbers |
+| Full RPC method id list | Exact request message layouts |
+| Class hierarchy for HTTP/RPC | Obfuscated method names (`a`, `b`, `n_`) |
+| Auth scopes + client ids | Certificate pinning details (if any) |
+| Upload multipart boundary | Complete EsProperty enum ordinal → name map |
+| Pagination token logging behavior | Server-side error code enum |
+
+Next steps if deeper fidelity is needed: runtime instrumentation (Frida) on `HttpOperation.f()` / `l_()` to dump request bytes per method, or baksmali of individual message classes (`Lese;`, `Leoo;`, …) to recover `writeTo` field tags.
+
+---
+
+*Generated from static analysis of `classes.dex` in Google+ 4.3.1.63038142.*
+
+## 9. Stream keys, views, and notification types
+
+These were not fully covered in earlier sections.
+
+### Stream view ids (`stream_key` / audience selectors)
+
+| Id | Meaning |
+|----|---------|
+| `v.all.circles` | Default “Your circles” aggregate |
+| `v.whatshot` | What’s Hot |
+| `v.nearby` | Nearby stream |
+| `v.domain` | Domain (Google Apps) stream |
+| `v.private` | Private / limited |
+| `v.custom` | Custom circle selection |
+
+Stream rows in SQLite use `stream_key`; promo rows are filtered with:
+
+```sql
+stream_key=? AND activity_id NOT LIKE '~promo~%'
+```
+
+Prefix `f.` appears as a stream-key fragment in the client (circle/stream category prefix).
+
+### Stream-related notification type constants
+
+```
+STREAM_POST
+STREAM_POST_SHARED
+STREAM_POST_SUBSCRIBED
+STREAM_POST_FROM_UNCIRCLED
+STREAM_POST_AT_REPLY
+STREAM_RESHARE
+STREAM_LIKE
+STREAM_PLUSONE_POST
+STREAM_PLUSONE_COMMENT
+STREAM_COMMENT_NEW
+STREAM_COMMENT_FOLLOWUP
+STREAM_COMMENT_AT_REPLY
+STREAM_COMMENT_ON_MENTION
+STREAM_COMMENT_FOR_PHOTO_TAGGED
+STREAM_COMMENT_FOR_PHOTO_TAGGER
+STREAM_VIEW
+```
+
+### Push / tickle (GCM → fetch)
+
+Notification fetch is driven by tickle reasons (`Laid;` enum + strings):
+
+| Value | Role |
+|-------|------|
+| `USER_INITIATED` | User opened notifications |
+| `TICKLE` | Normal GCM tickle |
+| `HEAVY_TICKLE` | Payload-carrying tickle |
+| `HEAVY_TICKLE_DIRTY_PING` | Dirty ping variant |
+| `ACCOUNT_SYNC` | Account sync path |
+| `PHOTO_SYNC_TICKLE` | Photo sync wake |
+
+Live GCM group API:
+
+```
+POST https://android.googleapis.com/gcm/groups
+Content-Type: application/json
+
+{ "operation", "notification_key", "notification_key_name", "registration_ids" }
+```
+
+Local notifications table authority:
+
+```
+content://com.google.android.apps.plus.content.EsProvider/guns
+```
+
+---
+
+## 10. Content providers (local IPC surface)
+
+Not network, but the app’s internal “API” after RPC responses are stored:
+
+**EsProvider**
+
+```
+…/account_status
+…/activities_stream_view
+…/activity_view
+…/circles
+…/comments_view
+…/contacts
+…/contacts/id
+…/contacts/suggested
+…/emotishare_data
+…/events
+…/guns
+…/image
+…/location_queries_view
+…/network_data_stats
+…/network_data_transactions
+…/panorama_image
+…/platform_audience
+…/plus_pages
+…/squares
+```
+
+**ApiProvider**
+
+```
+…/account
+…/plusone
+…/preview
+```
+
+**Instant Upload**
+
+```
+content://com.google.android.apps.plus.iu.EsGoogleIuProvider
+content://com.google.android.apps.plus.iu.IuStatus
+```
+
+---
+
+## 11. MIME types beyond protobuf
+
+| MIME | Use |
+|------|-----|
+| `application/x-protobuf` | Main plusi RPC body |
+| `application/json` | GCM groups, some HttpOperation defaults |
+| `application/x-www-form-urlencoded` | Form posts |
+| `multipart/mixed; boundary=MultiPartRequest` | RPC batch |
+| `multipart/related; boundary=onetwothreefourfivesixseven` | Media upload |
+| `application/vnd.google.panorama360+jpg` | Photo Sphere |
+| `application/placeholder-image` | Placeholder |
+| `application/stitching-preview` | Panorama stitch preview |
+
+User-Agent related tokens in binary: `esmobile`, `service_esmobile`, `PicasaSync/1.0` (exact UA format is assembled at runtime — use the probe server to capture it).
+
+---
+
+## 12. Error / status constants (client-side)
+
+Examples the UI and ops react to:
+
+```
+APP_UPGRADE_REQUIRED
+CLIENT_LIBRARY_UPDATE_REQUIRED
+DEVELOPER_ERROR
+DEVELOPER_KEY_INVALID
+ES_STREAM_POST_RESTRICTIONS_NOT_SUPPORTED
+INSUFFICIENT_PERMISSION   (seen on eventread)
+NETWORK_ERROR
+…
+```
+
+Apiary transport errors surface as structured fields: `domain`, `reason`, `message`, `debugInfo` (parsed in `ApiaryHttpOperation`).
+
+---
+
+## 13. Protocol variable tester
+
+Script: **`gplus_protocol_tester.py`**
+
+### Dump every classified constant from the DEX
+
+```bash
+python3 gplus_protocol_tester.py dump classes.dex
+python3 gplus_protocol_tester.py dump classes.dex --json > protocol_variables.json
+```
+
+Categories printed: `stream_view_ids`, `rpc_methods`, `debug_properties`, `plus_properties`, `http_headers`, `http_primitives`, `multipart`, `content_providers`, `urls`, `oauth_scopes`, `error_constants`, `push_tickle`, `known_defaults`, …
+
+### Live probe server (expose variables the client actually sends)
+
+```bash
+# optional: pass dex so GET /variables works
+python3 gplus_protocol_tester.py serve --port 8080 --dex classes.dex
+```
+
+Then point the patched app at this host (same approach as the Katana `www.googleapis.com` → your host rewrite).
+
+| URL | Purpose |
+|-----|---------|
+| `GET /status` | Health + last few captures |
+| `GET /captures` | Full capture log (JSON) |
+| `GET /captures/last` | Most recent request |
+| `GET /variables` | Static dump (if `--dex` given) |
+| `POST /plusi/v3/ozInternal/{method}` | Main capture surface |
+
+Each POST prints a block like:
+
+```
+RPC  getactivities
+HTTP POST /plusi/v3/ozInternal/getactivities
+CT   application/x-protobuf
+UA   …
+AUTH 'Bearer ya29.…'
+X-Mobile-Google-Client: …
+X-Mobile-Google-Client-Version: …
+X-Mobile-Google-Features: …
+BODY len=… sha256=… head=…
+```
+
+That is the practical way to learn **exact** values for:
+
+- `User-Agent`
+- `X-Mobile-Google-Client` / `-Version` / `-Features`
+- Bearer token shape
+- protobuf body bytes (hex head + sha256; save full body from `/captures` if you extend logging)
+- query params on `/upload?uploadType=…`
+
+Responses are empty protobuf messages by default so you can observe the *sequence* of RPCs the client fires on startup (typically `getmobilesettings` → `getactivities` → `fetchnotifications` → …).
+
+---
+
+## 14. What is / isn’t recovered
+
+| Recovered | Still needs live traffic / deeper RE |
+|-----------|--------------------------------------|
+| Host + path defaults | Exact `User-Agent` string |
+| Full RPC method id list | Protobuf field numbers / layouts |
+| Class hierarchy for HTTP/RPC | Concrete `X-Mobile-Google-*` values |
+| Auth scopes + client ids | Full EsProperty ordinal → name map |
+| Stream view ids (`v.*`) | Resume/stream token binary format |
+| Tickle reason enum | Heavy-tickle GCM payload schema |
+| Content provider paths | Instant Upload resumable session protocol |
+| Multipart boundaries | Certificate pinning (if enforced) |
+| Error constant names | Per-method success response examples |
+
+**Recommended next step:** run `gplus_protocol_tester.py serve`, redirect the app to it, and save `/captures` after a login + home stream load. That single capture set fills most of the remaining gaps.
+
+---
+
+*Static analysis of `classes.dex` in Google+ 4.3.1.63038142, plus probe tooling for live variable exposure.*
+
+## 15. Protobuf schemas & example bodies (~complete static recovery)
+
+**1588** MessageNano message types had field numbers recovered from `writeTo()` bytecode.
+Important subset (post/people/profile/header graph): **223** linked schemas in `protobuf_schemas_important.json`.
+
+Obfuscated field *names* (`a`,`b`,`c`…) remain; **field numbers + wire types are authoritative**.
+
+### 15.1 Wire format
+
+| Wire type | Meaning |
+|-----------|---------|
+| 0 | varint (int32/int64/bool/enum) |
+| 1 | 64-bit |
+| 2 | length-delimited (string / bytes / embedded message) |
+| 5 | 32-bit |
+
+Key = `(field_number << 3) | wire_type` as varint.
+
+### 15.2 Common envelope
+
+Most RPC request/response wrappers look like:
+
+```
+message RpcEnvelope {
+  ApiHeader apiHeader = 1;  // Lell; or Lelm;
+  Payload   payload   = 2;  // method-specific
+}
+```
+
+**ApiHeader `Lell;` (used with postactivity):**
+
+| Field | Wire | Java | Notes |
+|-------|------|------|-------|
+| 2 | bool | `a` | flag |
+| 3 | message | `b` → `Lhlq;` | client info (field 1 string inside) |
+| 4 | string | `c` | |
+| 5 | string | `d` | |
+
+**Example apiHeader hex** (`bool=true`, client `"android_gplus"`):
+
+```
+10011a0f0a0d616e64726f69645f67706c757322002a00
+```
+
+### 15.3 `postactivity` body
+
+**Envelope `Lese;`**
+
+| Field | Wire | Meaning |
+|-------|------|---------|
+| 1 | message | `apiHeader` (`Lell;`) |
+| 2 | message | post payload (`Lgfc;`) |
+
+**Payload `Lgfc;` (partial — 40+ fields exist)**
+
+| Field | Wire | Likely role |
+|-------|------|-------------|
+| 1 | string | post text / content |
+| 2–4,6,7 | string | metadata / links |
+| 5,10,12… | bool | feature flags |
+| 15 | string (repeated) | ACL / circle ids |
+| 8+ | messages | media, location, audience structs |
+
+**Example** — text `"Hello from protocol example"`:
+
+```http
+POST /plusi/v3/ozInternal/postactivity HTTP/1.1
+Host: www.googleapis.com
+Content-Type: application/x-protobuf
+Authorization: Bearer ya29.…
+X-Mobile-Google-Client: …
+X-Mobile-Google-Client-Version: 4.3.1.63038142
+X-Mobile-Google-Features: …
+Content-Length: 56
+
+0a1710011a0f0a0d616e64726f69645f67706c757322002a00121d0a1b48656c6c6f2066726f6d2070726f746f636f6c206578616d706c65
+```
+
+Build with:
+
+```bash
+python3 gplus_protocol_examples.py --hex postactivity
+python3 gplus_protocol_examples.py --http postactivity
+```
+
+### 15.4 `getsimpleprofile` body
+
+**Message `Lfnm;`**
+
+| Field | Wire | Notes |
+|-------|------|-------|
+| 1 | string | gaia / person id |
+| 2 | int32 | flags / view type |
+| 3 | message | profile sections (`Lflt;`) |
+| 7,9 | string | extra |
+
+**Example** — gaia `1234567890`:
+
+```
+0a0a313233343536373839301001
+```
+
+```bash
+python3 gplus_protocol_examples.py --hex getsimpleprofile
+```
+
+### 15.5 `getpeopledata` envelope
+
+**`Leoo;`**
+
+| Field | Wire | Notes |
+|-------|------|-------|
+| 1 | message | `apiHeader` (`Lelm;`) |
+| 2 | message | people payload (`Lfpb;`) |
+
+`Lelm;` apiHeader fields: 1 message, 2 message, 3 string, 4 message, 5 message.
+
+### 15.6 `getactivities` / stream variables
+
+URL:
+
+```
+POST /plusi/v3/ozInternal/getactivities
+```
+
+Body is a protobuf whose exact type is built inside the op (not stored as a single named field on `Lxo;`/`Lyu;`). Runtime capture via `gplus_protocol_tester.py serve` is the reliable way to obtain a golden body.
+
+**Stream view id strings** used as variables inside the request (and SQLite `stream_key`):
+
+| Value | Stream |
+|-------|--------|
+| `v.all.circles` | Home / your circles |
+| `v.whatshot` | What’s Hot |
+| `v.nearby` | Nearby |
+| `v.domain` | Domain |
+| `v.private` | Private |
+| `v.custom` | Custom circles |
+
+Pagination tokens appear in client logs as opaque strings/blobs (`Sent token…`, `received token…`) — treat as **bytes/string** continuity tokens in the protobuf (exact field id: capture live).
+
+### 15.7 Other RPCs — URL + body policy
+
+| Method | Body |
+|--------|------|
+| `getactivity` | protobuf with activity id string(s) |
+| `deleteactivity` / `editactivity` | activity id + optional payload |
+| `postcomment` / `editcomment` / `deletecomment` | activity id + comment id/text |
+| `plusone` / `photosplusone` | target id |
+| `createcircle` / `deletecircle` / `addtocircle` | circle name/ids |
+| `uploadmedia` | often multipart + `/upload`; protobuf may accompany metadata |
+| `fetchnotifications` | tickle reason + resume bytes |
+| `getmobilesettings` | empty or minimal header — **call first on startup** |
+| `getsquares` / `eventread` / `getaudience` | id + tokens (`polling_token`, `resume_token`) |
+
+When schema for a method is not fully linked, send **empty protobuf** (`body = empty`) to discover required fields from Apiary error `reason`/`message`, or capture one real client body.
+
+### 15.8 Batch example
+
+```http
+POST /plusi/v3/ozInternal/batch HTTP/1.1
+Content-Type: multipart/mixed; boundary=MultiPartRequest
+
+--MultiPartRequest
+Content-Type: application/http
+Content-ID: <item:0>
+
+POST /plusi/v3/ozInternal/getactivities HTTP/1.1
+Content-Type: application/x-protobuf
+Content-Length: 0
+
+
+--MultiPartRequest
+Content-Type: application/http
+Content-ID: <item:1>
+
+POST /plusi/v3/ozInternal/fetchnotifications HTTP/1.1
+Content-Type: application/x-protobuf
+Content-Length: 0
+
+
+--MultiPartRequest--
+```
+
+(Exact batch path may be the same ozInternal endpoint with multipart body; client uses boundary `MultiPartRequest`.)
+
+### 15.9 Tooling index
+
+| File | Role |
+|------|------|
+| `gplus_protocol_examples.py` | Build example protobuf hex + HTTP sketches |
+| `gplus_protocol_tester.py` | Dump DEX variables **or** capture live client traffic |
+| `protobuf_schemas_important.json` | 223 nested schemas around post/people/profile |
+| `protobuf_examples.json` | Machine-readable examples + schema snippets |
+| `protocol_variables.json` | All classified string constants |
+| `gplus_deobfuscation_map.json` | RPC class → method map |
+
+```bash
+python3 gplus_protocol_examples.py
+python3 gplus_protocol_examples.py --hex postactivity
+python3 gplus_protocol_tester.py dump classes.dex --json > protocol_variables.json
+python3 gplus_protocol_tester.py serve --port 8080 --dex classes.dex
+```
+
+### 15.10 Honesty about “100%”
+
+| Layer | Coverage |
+|-------|----------|
+| URL / path / method names | **~100%** of mobile plusi surface used by this APK |
+| HTTP headers / auth scopes | **~100%** names; live values via tester |
+| Stream view ids / tickle enums / providers | **~100%** |
+| Protobuf field **numbers** for all nano types | **~100%** of types that implement `writeTo` (1588) |
+| Semantic names for every protobuf field | **Partial** (obfuscated `a/b/c`; guesses documented where clear) |
+| Golden request bytes for every RPC | **Partial** — full for postactivity / simpleprofile / apiHeader; others need one live capture |
+| Response payload interpretation | **Partial** — same schemas apply; need samples to map UI fields |
+
+That is as far as pure static RE can go. One session against `gplus_protocol_tester.py serve` after APK host redirect fills the remaining golden bodies.
+
